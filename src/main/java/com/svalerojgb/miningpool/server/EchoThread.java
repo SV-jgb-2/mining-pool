@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.net.Socket;
 import java.io.InputStreamReader;
+import java.security.NoSuchAlgorithmException;
 import java.util.List;
 
 public class EchoThread extends Thread implements PropertyChangeListener{
@@ -57,6 +58,12 @@ public class EchoThread extends Thread implements PropertyChangeListener{
         }
     }
 
+    public void sendMessage(String msg) {
+        if (out != null) {
+            out.println(msg);
+        }
+    }
+
     //Implementación del protocolo, se parsea lo que llega del cliente
     private void processMessage(String msg) {
         if (msg.equals(Protocol.CONNECT)) {
@@ -64,7 +71,17 @@ public class EchoThread extends Thread implements PropertyChangeListener{
             String answer = Protocol.ACK + " - " + chat.getClientCount() + " total clients";
             System.out.println("[server] " + answer);
             out.println(answer);
-
+        } else if (msg.equals(Protocol.ACK)) {
+            System.out.println("[server] El cliente ha confirmado la petición");
+        } else if (msg.startsWith(Protocol.SOL + " ")) {
+            try {
+                int salt = Integer.parseInt(msg.split(" ")[1]);
+                chat.validationSolution(salt, this);
+            } catch (NumberFormatException e) {
+                out.println(e.getMessage());
+            } catch (NoSuchAlgorithmException e) {
+                throw new RuntimeException(e);
+            }
         } else if (msg.equals(Protocol.DISCONNECT)) {
             out.println("Bye!");
             running = false; // Sale del while  y ejecuta el finally
@@ -78,6 +95,6 @@ public class EchoThread extends Thread implements PropertyChangeListener{
     @Override
     public void propertyChange(PropertyChangeEvent evt) {
         if (out != null)
-            out.println("Mensaje recibido: " + evt.getNewValue());
+            out.println(evt.getNewValue());
     }
 }
