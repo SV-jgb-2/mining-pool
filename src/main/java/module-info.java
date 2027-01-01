@@ -1,7 +1,6 @@
 module com.svalerojgb.miningpool {
     requires javafx.controls;
     requires javafx.fxml;
-    requires jdk.jshell;
     requires java.desktop;
 
 
