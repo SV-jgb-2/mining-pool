@@ -7,56 +7,26 @@ import java.beans.PropertyChangeListener;
 import java.beans.PropertyChangeSupport;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
-// Usamos patrón observer: Necesitamos que cuando `Chat` reciba un mensaje nuevo,
-// avise automáticamente a todos los `EchoThread` conectados para que cada hilo se
-// lo reenvíe a su cliente por su `PrintWriter`. chat = emisor
+// Patrón observer: cuando cambia la dificultad o se resuelve un bloque,
+// avisa automáticamente a todos los EchoThread conectados.
 public class Chat {
-    // Para solucionar las condiciones de carrera 8race Conditions) varios hilos pueden llamar al mismo milisegundo a chat.addMessage
-    // usamos una lista sincronizada (Collections.synchronizedList)
-    private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
     private final PropertyChangeSupport pcs = new PropertyChangeSupport(this);
 
-    // Sesión Cliente
     // CopyOnWriteArrayList es thread-safe y permite iterar sin ConcurrentModificationException
-    // (ideal para listas de conexiones que se leen mucho y cambian poco).
-    private  final CopyOnWriteArrayList<EchoThread> sessionsClients = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<EchoThread> sessionsClients = new CopyOnWriteArrayList<>();
 
-    // estado del bloque
+    // Estado del bloque
+    private final BlockGenerator blockGenerator = new BlockGenerator();
+    private final List<String> pendingTransactions = new ArrayList<>();
     private String currentBlock = null;
     private boolean blockSolved = false;
-    BlockGenerator blockGenerator;
-
-    public Chat() {
-        blockGenerator = new BlockGenerator();
-    }
-
-    // Para que un cliente no se quede esperando un nuevo bloque y pueda empezr aminar al conectarse
+    private int difficulty = Protocol.DEFAULT_DIFFICULTY;
     private int nextRangeStart = 0;
-    private static final int RANGE_SIZE = 1000;
-    private synchronized void assignRange(EchoThread client) {
-        int start = nextRangeStart;
-        int end = start + RANGE_SIZE - 1;
-        nextRangeStart += RANGE_SIZE;
 
-        System.out.println("[server] Enviando a " + client.getName() + " -> rango " + start + "-" + end);
-        client.sendMessage(Protocol.NEW_REQUEST + " " + start + "-" + end + " " + currentBlock);
-    }
-
-    public void addMessage(String msg) {
-        // 1. Primero actualizamos el estado para que los listeners ya vean el mensaje guardado.
-        // 2. Pasamos null como oldValue para forzar que el evento se dispare siempre
-        //    (PropertyChangeSupport ignora el aviso si oldValue.equals(newValue), ej. dos "end" seguidos).
-        messages.add(msg); // guardo msg
-        this.pcs.firePropertyChange("messages", null, msg); // aviso del cambio
-    }
-
-    public List<String> getMessages() {
-        return messages;
-    }
+    // --- OBSERVER ---
 
     public void addPropertyChangeListener(PropertyChangeListener listener) {
         this.pcs.addPropertyChangeListener(listener);
@@ -66,14 +36,73 @@ public class Chat {
         this.pcs.removePropertyChangeListener(listener);
     }
 
-    // CLIENTES
+    private int getRangeSize() {
+        // Mínimo 1000; para dificultades altas escalamos con (16^difficulty) * 2
+        return Math.max(1000, (int) Math.pow(16, difficulty) * 2);
+    }
 
-    public void addClient(EchoThread client) {
-        // operación atómica: evista duplicados si manda connect dos veces
-        boolean added = sessionsClients.addIfAbsent(client);
-        if (added && currentBlock != null && !blockSolved) {
+    // --- CLIENTES ---
+
+    public synchronized boolean addClient(EchoThread client) {
+        // Operación atómica: evita duplicados si manda connect/S dos veces
+        return sessionsClients.addIfAbsent(client);
+    }
+
+    public synchronized void assignIfActive(EchoThread client) {
+        if (currentBlock == null || blockSolved) {
+            // Si hay suficientes transacciones enviadas por clientes, priorizamos ese bloque
+            if (pendingTransactions.size() >= Protocol.TRANS_FOR_BLOCK) {
+                startNewBlock(consumePendingTransactions());
+            } else {
+                // Si aún no existe bloque o el anterior ya se resolvió, lanzamos uno nuevo AL INSTANTE
+                startNewBlock();
+            }
+        } else {
+            // Si ya hay un bloque activo sin resolver, le damos el siguiente rango libre
             assignRange(client);
         }
+    }
+
+    // --- TRANSACCIONES ENVIADAS POR CLIENTES ---
+
+    private String consumePendingTransactions() {
+        StringBuilder trama = new StringBuilder();
+        for (int i = 0; i < Protocol.TRANS_FOR_BLOCK; i++) {
+            trama.append(pendingTransactions.remove(0));
+        }
+        return trama.toString();
+    }
+
+    public synchronized void addTransaction(String tx, EchoThread sender) {
+        pendingTransactions.add(tx);
+        int count = pendingTransactions.size();
+        System.out.println("[server:CH] Transacción recibida (" + count + "/"
+                + Protocol.TRANS_FOR_BLOCK + "): " + tx);
+
+        if (count >= Protocol.TRANS_FOR_BLOCK) {
+            if (sessionsClients.isEmpty()) {
+                sender.sendMessage("Transacción guardada (" + count + "/"
+                        + Protocol.TRANS_FOR_BLOCK + "). Se minará cuando haya mineros conectados.");
+                return;
+            }
+            String trama = consumePendingTransactions();
+            sender.sendMessage("Se han agrupado " + Protocol.TRANS_FOR_BLOCK
+                    + " transacciones. Lanzando nuevo bloque.");
+            startNewBlock(trama);
+        } else {
+            sender.sendMessage("Transacción añadida (" + count + "/"
+                    + Protocol.TRANS_FOR_BLOCK + "): " + tx);
+        }
+    }
+
+    public synchronized void assignNextRangeIfActive(EchoThread client) {
+        if (currentBlock != null && !blockSolved && sessionsClients.contains(client)) {
+            assignRange(client);
+        }
+    }
+
+    public synchronized boolean isClientActive(EchoThread client) {
+        return sessionsClients.contains(client);
     }
 
     public void removeClient(EchoThread client) {
@@ -84,33 +113,61 @@ public class Chat {
         return sessionsClients.size();
     }
 
-    // CREADOR  Y REPATIDOR DE BLOQUES
+    // DIFICULTAD //
+    // Métodos de dificultad (única fuente de verdad + aviso por Observer):
+    public synchronized int getDifficulty() {
+        return difficulty;
+    }
+
+    public synchronized void setDifficulty(int newDifficulty) {
+        this.difficulty = Math.max(1, Math.min(5, newDifficulty));
+        this.currentBlock = null;
+        this.blockSolved = false;
+        this.sessionsClients.clear(); // esperan a reconfirmar [S/N] para entrar en la nueva ronda
+        System.out.println("[server:CH] Dificultad establecida en " + this.difficulty + " ceros (esperando respuesta [S/N] de los clientes)");
+        this.pcs.firePropertyChange("difficulty", null, Protocol.DIFFICULTY + " " + this.difficulty);
+    }
+
+
+    // --- CREADOR Y REPARTIDOR DE BLOQUES ---
+
+    private synchronized void assignRange(EchoThread client) {
+        int rangeSize = getRangeSize();
+        int start = nextRangeStart;
+        int end = start + rangeSize - 1;
+        nextRangeStart += rangeSize;
+
+        System.out.println("[server:CH] Enviando a " + client.getName() + " -> rango " + start + "-" + end);
+        client.sendMessage(Protocol.NEW_REQUEST + " " + start + "-" + end + " " + currentBlock);
+    }
 
     public synchronized void startNewBlock() {
+        startNewBlock(String.valueOf(blockGenerator.plot()));
+    }
+
+    public synchronized void startNewBlock(String trama) {
         if (sessionsClients.isEmpty()) return;
 
         nextRangeStart = 0;
-        currentBlock = String.valueOf(blockGenerator.plot());
+        currentBlock = trama;
         blockSolved = false;
-        System.out.println("[server] === NUEVO BLOQUE === TRAMA: " + currentBlock);
+        System.out.println("[server:CH] === NUEVO BLOQUE (dif=" + difficulty + ") === TRAMA: " + currentBlock);
 
-        // enviamos a cada cliente su rango individual
         for (EchoThread client : sessionsClients) {
             assignRange(client);
         }
     }
 
     public synchronized boolean validationSolution(int salt, EchoThread winner) throws NoSuchAlgorithmException {
-        var difficulty = 2;
-        if (!blockSolved && HasCalculator.validate(currentBlock, salt, difficulty)) {
+        if (currentBlock != null && !blockSolved && HasCalculator.validate(currentBlock, salt, difficulty)) {
             blockSolved = true;
-            System.out.println("[server] ✅ SOLUCIÓN VÁLIDA de " + winner.getName()
+            System.out.println("[server:CH] ✅ SOLUCIÓN VÁLIDA de " + winner.getName()
                     + " | Salt = " + salt
                     + " | Enviando END a todos");
             pcs.firePropertyChange("end", null, Protocol.END);
             return true;
         } else {
-            System.out.println("[server] ❌ Solución rechazada de " + winner.getName()
+            System.out.println("[server:CH] ❌ Solución rechazada de " + winner.getName()
                     + " (inválida o bloque ya resuelto) | Salt = " + salt);
             return false;
         }

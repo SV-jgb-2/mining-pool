@@ -9,7 +9,7 @@ public class HasCalculator {
     public static String sha256(String trama) throws NoSuchAlgorithmException{
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            byte [] digest = sha.digest(trama.getBytes()); // ya tenemos el mensaje hash
+            byte [] digest = sha.digest(trama.getBytes(StandardCharsets.UTF_8)); // ya tenemos el mensaje hash
 
             // ahora lo convertimos a una cadena hexadecimal
             StringBuilder hexString = new StringBuilder();
